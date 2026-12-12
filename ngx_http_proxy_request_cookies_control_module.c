@@ -32,41 +32,42 @@ typedef enum {
 
 
 typedef struct {
-    ngx_uint_t                               opcode;
-    ngx_str_t                                name;
-    ngx_array_t                             *name_list;
-    ngx_http_complex_value_t                *value;
+    ngx_uint_t                 opcode;
+    ngx_str_t                  name;
+    ngx_array_t               *name_list;
+    ngx_http_complex_value_t  *value;
 #if (NGX_EXPR)
-    ngx_expr_when_id_t                       expr_id;
+    ngx_expr_when_id_t         expr_id;
 #else
-    ngx_http_complex_value_t                *filter;
-    ngx_flag_t                               negative;
+    ngx_http_complex_value_t  *filter;
+    ngx_flag_t                 negative;
 #endif
-    ngx_flag_t                               ignore_case;
-    ngx_flag_t                               next;
-    ngx_flag_t                               break_flag;
-    ngx_flag_t                               wildcard;
-    ngx_uint_t                               id;
+    ngx_flag_t                 ignore_case;
+    ngx_flag_t                 next;
+    ngx_flag_t                 break_flag;
+    ngx_flag_t                 wildcard;
+    ngx_uint_t                 slot;
 } ngx_http_proxy_request_cookies_control_rule_t;
 
 
 typedef struct {
-    ngx_array_t                             *rules;
-    ngx_uint_t                               rules_cnt;
+    ngx_array_t               *rules;
+    ngx_uint_t                 rules_cnt;
 } ngx_http_proxy_request_cookies_control_loc_conf_t;
 
 
 typedef struct {
-    ngx_str_t                                name;
-    ngx_str_t                                value;
-    ngx_uint_t                               cleared;
-    ngx_uint_t                               has_equals;
+    ngx_str_t                  name;
+    ngx_str_t                  value;
+    ngx_uint_t                 cleared;
+    ngx_uint_t                 has_equals;
 } ngx_http_proxy_request_cookies_control_cookie_t;
 
 
 typedef struct {
-    ngx_uint_t                              *bits;
-    ngx_uint_t                               size;
+    ngx_uint_t                *bits;
+    ngx_uint_t                 size;
+    ngx_uint_t                 word;
 } ngx_http_proxy_request_cookies_control_bitmap_t;
 
 
@@ -84,12 +85,11 @@ static ngx_int_t ngx_http_proxy_request_cookies_control_parse_headers(
     ngx_http_request_t *r, ngx_list_t *headers, ngx_array_t *cookies,
     ngx_table_elt_t **cookie_header);
 static ngx_int_t ngx_http_proxy_request_cookies_control_exec_rule(
-    ngx_http_request_t *r, ngx_array_t **cookies,
-    ngx_http_proxy_request_cookies_control_rule_t *rule,
-    ngx_uint_t *changed);
+    ngx_http_request_t *r, ngx_array_t *cookies,
+    ngx_http_proxy_request_cookies_control_rule_t *rule, ngx_uint_t *changed);
 static ngx_int_t ngx_http_proxy_request_cookies_control_rebuild_header(
-    ngx_http_request_t *r, ngx_list_t *headers,
-    ngx_table_elt_t *cookie_header, ngx_array_t *cookies);
+    ngx_http_request_t *r, ngx_list_t *headers, ngx_table_elt_t *cookie_header,
+    ngx_array_t *cookies);
 static ngx_int_t ngx_http_proxy_request_cookies_control_is_cookie_header(
     ngx_table_elt_t *h);
 static ngx_int_t ngx_http_proxy_request_cookies_control_match_rule_name(
@@ -97,14 +97,17 @@ static ngx_int_t ngx_http_proxy_request_cookies_control_match_rule_name(
 static ngx_int_t ngx_http_proxy_request_cookies_control_match_name(
     ngx_str_t *name, ngx_str_t *pattern, ngx_flag_t ignore_case);
 
-static char *ngx_http_proxy_request_cookies_control_directive(
-    ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *ngx_http_proxy_request_cookies_control_directive(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 
 static void *ngx_http_proxy_request_cookies_control_create_loc_conf(
     ngx_conf_t *cf);
 static char *ngx_http_proxy_request_cookies_control_merge_loc_conf(
     ngx_conf_t *cf, void *parent, void *child);
 
+static void ngx_http_proxy_request_cookies_control_index(
+    ngx_http_proxy_request_cookies_control_loc_conf_t *conf,
+    ngx_http_proxy_request_cookies_control_rule_t *rule);
 static ngx_int_t ngx_http_proxy_request_cookies_control_bitmap_init(
     ngx_http_proxy_request_cookies_control_bitmap_t *bm, ngx_uint_t size,
     ngx_pool_t *pool);
@@ -162,6 +165,42 @@ ngx_module_t  ngx_http_proxy_request_cookies_control_module = {
 };
 
 
+static void
+ngx_http_proxy_request_cookies_control_index(
+    ngx_http_proxy_request_cookies_control_loc_conf_t *conf,
+    ngx_http_proxy_request_cookies_control_rule_t *rule)
+{
+    ngx_http_proxy_request_cookies_control_rule_t  *r;
+
+    rule->slot = NGX_CONF_UNSET_UINT;
+
+    if (rule->wildcard
+        || rule->opcode == NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_KEEP)
+    {
+        return;
+    }
+
+    for (r = conf->rules->elts; r < rule; r++) {
+        if (r->wildcard
+            || r->opcode == NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_KEEP
+            || r->name.len != rule->name.len
+            || ngx_strncasecmp(r->name.data, rule->name.data, r->name.len)
+               != 0)
+        {
+            continue;
+        }
+
+        if (r->slot == NGX_CONF_UNSET_UINT) {
+            r->slot = conf->rules_cnt++;
+        }
+
+        rule->slot = r->slot;
+
+        return;
+    }
+}
+
+
 static ngx_int_t
 ngx_http_proxy_request_cookies_control_bitmap_init(
     ngx_http_proxy_request_cookies_control_bitmap_t *bm, ngx_uint_t size,
@@ -170,13 +209,15 @@ ngx_http_proxy_request_cookies_control_bitmap_init(
     ngx_uint_t  n;
 
     bm->size = size;
-    bm->bits = NULL;
 
-    if (size == 0) {
+    if (size <= NGX_PTR_SIZE * 8) {
+        bm->word = 0;
+        bm->bits = &bm->word;
+
         return NGX_OK;
     }
 
-    n = (size + NGX_INT_T_LEN - 1) / NGX_INT_T_LEN;
+    n = (size - 1) / (NGX_PTR_SIZE * 8) + 1;
 
     bm->bits = ngx_pcalloc(pool, n * sizeof(ngx_uint_t));
     if (bm->bits == NULL) {
@@ -191,9 +232,9 @@ static void
 ngx_http_proxy_request_cookies_control_bitmap_set(
     ngx_http_proxy_request_cookies_control_bitmap_t *bm, ngx_uint_t bit)
 {
-    if (bm->bits && bit < bm->size) {
-        bm->bits[bit / NGX_INT_T_LEN]
-            |= (ngx_uint_t) 1 << (bit % NGX_INT_T_LEN);
+    if (bit < bm->size) {
+        bm->bits[bit / (NGX_PTR_SIZE * 8)]
+            |= (ngx_uint_t) 1 << (bit % (NGX_PTR_SIZE * 8));
     }
 }
 
@@ -202,12 +243,12 @@ static ngx_int_t
 ngx_http_proxy_request_cookies_control_bitmap_isset(
     ngx_http_proxy_request_cookies_control_bitmap_t *bm, ngx_uint_t bit)
 {
-    if (bm->bits == NULL || bit >= bm->size) {
+    if (bit >= bm->size) {
         return NGX_DECLINED;
     }
 
-    if ((bm->bits[bit / NGX_INT_T_LEN]
-         & ((ngx_uint_t) 1 << (bit % NGX_INT_T_LEN)))
+    if ((bm->bits[bit / (NGX_PTR_SIZE * 8)]
+         & ((ngx_uint_t) 1 << (bit % (NGX_PTR_SIZE * 8))))
         == 0)
     {
         return NGX_DECLINED;
@@ -218,12 +259,12 @@ ngx_http_proxy_request_cookies_control_bitmap_isset(
 
 
 static ngx_int_t
-ngx_http_proxy_request_cookies_control_parse_cookie_value(
-    ngx_http_request_t *r, ngx_str_t *src, ngx_array_t *cookies)
+ngx_http_proxy_request_cookies_control_parse_cookie_value(ngx_http_request_t *r,
+    ngx_str_t *src, ngx_array_t *cookies)
 {
-    u_char                                         *start, *end, *last, *p;
-    ngx_str_t                                       name, value;
-    ngx_http_proxy_request_cookies_control_cookie_t *cookie;
+    u_char                                           *start, *end, *last, *p;
+    ngx_str_t                                         name, value;
+    ngx_http_proxy_request_cookies_control_cookie_t  *cookie;
 
     if (src == NULL || src->len == 0) {
         return NGX_OK;
@@ -278,7 +319,7 @@ ngx_http_proxy_request_cookies_control_parse_cookie_value(
         cookie->name = name;
         cookie->value = value;
         cookie->cleared = 0;
-        cookie->has_equals = p != NULL;
+        cookie->has_equals = (p != NULL);
 
         start = last < end ? last + 1 : end;
     }
@@ -291,16 +332,15 @@ static ngx_int_t
 ngx_http_proxy_request_cookies_control_filter(ngx_http_request_t *r,
     ngx_http_proxy_filter_ctx_t *ctx)
 {
+    ngx_int_t                                           rc;
     ngx_http_proxy_request_cookies_control_loc_conf_t  *clcf;
-
-    ngx_int_t  rc;
 
     if (ctx->headers == NULL) {
         return NGX_DECLINED;
     }
 
-    clcf = ngx_http_get_module_loc_conf(r,
-                                ngx_http_proxy_request_cookies_control_module);
+    clcf = ngx_http_get_module_loc_conf(
+               r, ngx_http_proxy_request_cookies_control_module);
 
     rc = ngx_http_proxy_request_cookies_control_exec(r, ctx->headers,
                                                      clcf->rules,
@@ -318,7 +358,7 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
     ngx_list_t *headers, ngx_array_t *rules, ngx_uint_t rules_cnt)
 {
     ngx_int_t                                        rc;
-    ngx_uint_t                                       i, j;
+    ngx_uint_t                                       i;
     ngx_uint_t                                       changed, filtered;
     ngx_table_elt_t                                 *cookie_header;
     ngx_array_t                                     *cookies;
@@ -333,13 +373,15 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    cookies = ngx_array_create(r->pool, 4,
-                    sizeof(ngx_http_proxy_request_cookies_control_cookie_t));
+    cookies = ngx_array_create(
+                  r->pool, 4,
+                  sizeof(ngx_http_proxy_request_cookies_control_cookie_t));
     if (cookies == NULL) {
         return NGX_ERROR;
     }
 
     cookie_header = NULL;
+
     if (ngx_http_proxy_request_cookies_control_parse_headers(r, headers,
                                                              cookies,
                                                              &cookie_header)
@@ -360,49 +402,19 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
 
     for (i = 0; i < rules->nelts; i++) {
 
-        if (!rule[i].wildcard
-            && rule[i].opcode
-               != NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_KEEP)
+        if (rule[i].slot != NGX_CONF_UNSET_UINT
+            && ngx_http_proxy_request_cookies_control_bitmap_isset(
+                   &locked, rule[i].slot)
+               == NGX_OK)
         {
-            for (j = 0; j < i; j++) {
-                if (rule[j].wildcard
-                    || rule[j].opcode
-                       == NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_KEEP)
-                {
-                    continue;
-                }
-
-                if (rule[i].name.len != rule[j].name.len) {
-                    continue;
-                }
-
-                if (ngx_strncasecmp(rule[i].name.data, rule[j].name.data,
-                                    rule[i].name.len)
-                    != 0)
-                {
-                    continue;
-                }
-
-                if (ngx_http_proxy_request_cookies_control_bitmap_isset(
-                        &locked, rule[j].id)
-                    != NGX_OK)
-                {
-                    continue;
-                }
-
-                break;
-            }
-
-            if (j < i) {
-                continue;
-            }
+            continue;
         }
 
         changed = 0;
-        rc = ngx_http_proxy_request_cookies_control_exec_rule(r, &cookies,
+
+        rc = ngx_http_proxy_request_cookies_control_exec_rule(r, cookies,
                                                               &rule[i],
                                                               &changed);
-
         if (rc == NGX_ERROR) {
             return rc;
         }
@@ -415,13 +427,9 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
             filtered = 1;
         }
 
-        if (!rule[i].wildcard
-            && !rule[i].next
-            && rule[i].opcode
-               != NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_KEEP)
-        {
+        if (!rule[i].next && rule[i].slot != NGX_CONF_UNSET_UINT) {
             ngx_http_proxy_request_cookies_control_bitmap_set(&locked,
-                                                              rule[i].id);
+                                                              rule[i].slot);
         }
 
         if (rule[i].break_flag) {
@@ -451,7 +459,7 @@ ngx_http_proxy_request_cookies_control_parse_headers(ngx_http_request_t *r,
     part = &headers->part;
     h = part->elts;
 
-    for (i = 0; /* void */; i++) {
+    for (i = 0; /* void */ ; i++) {
 
         if (i >= part->nelts) {
             if (part->next == NULL) {
@@ -491,20 +499,18 @@ ngx_http_proxy_request_cookies_control_parse_headers(ngx_http_request_t *r,
 
 static ngx_int_t
 ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
-    ngx_array_t **cookies, ngx_http_proxy_request_cookies_control_rule_t *rule,
+    ngx_array_t *cookies, ngx_http_proxy_request_cookies_control_rule_t *rule,
     ngx_uint_t *changed)
 {
-    ngx_str_t                                        value, *n;
-    ngx_uint_t                                       i, j;
-    ngx_uint_t                                       found, matched;
-    ngx_array_t                                     *new_cookies;
-    ngx_http_proxy_request_cookies_control_cookie_t *cookie, *new_cookie;
+    ngx_str_t                                         value, *n;
+    ngx_uint_t                                        i, j;
+    ngx_uint_t                                        found, matched, kept;
+    ngx_http_proxy_request_cookies_control_cookie_t  *cookie;
 
     *changed = 0;
 
 #if (NGX_EXPR)
-    if (ngx_http_expr_get_result(r, rule->expr_id) != NGX_EXPR_WHEN_HIT)
-    {
+    if (ngx_http_expr_get_result(r, rule->expr_id) != NGX_EXPR_WHEN_HIT) {
         return NGX_DECLINED;
     }
 #else
@@ -530,11 +536,10 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
         return NGX_OK;
     }
 
-    cookie = (*cookies)->elts;
+    cookie = cookies->elts;
 
     if (rule->opcode == NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_CLEAR_ALL) {
-
-        for (i = 0; i < (*cookies)->nelts; i++) {
+        for (i = 0; i < cookies->nelts; i++) {
             if (cookie[i].cleared) {
                 continue;
             }
@@ -547,14 +552,9 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
     }
 
     if (rule->opcode == NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_KEEP) {
-        new_cookies = ngx_array_create(r->pool,
-                                       ngx_max(rule->name_list->nelts, 4),
-                  sizeof(ngx_http_proxy_request_cookies_control_cookie_t));
-        if (new_cookies == NULL) {
-            return NGX_ERROR;
-        }
+        kept = 0;
 
-        for (i = 0; i < (*cookies)->nelts; i++) {
+        for (i = 0; i < cookies->nelts; i++) {
             if (cookie[i].cleared) {
                 continue;
             }
@@ -577,16 +577,14 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
                 continue;
             }
 
-            new_cookie = ngx_array_push(new_cookies);
-            if (new_cookie == NULL) {
-                return NGX_ERROR;
+            if (kept != i) {
+                cookie[kept] = cookie[i];
             }
 
-            *new_cookie = cookie[i];
+            kept++;
         }
 
-        *cookies = new_cookies;
-
+        cookies->nelts = kept;
         *changed = 1;
 
         return NGX_OK;
@@ -603,7 +601,7 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
             return NGX_OK;
         }
 
-        cookie = ngx_array_push(*cookies);
+        cookie = ngx_array_push(cookies);
         if (cookie == NULL) {
             return NGX_ERROR;
         }
@@ -611,16 +609,16 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
         cookie->name = rule->name;
         cookie->value = value;
         cookie->cleared = 0;
-        cookie->has_equals = rule->name.len != 0;
+        cookie->has_equals = (rule->name.len != 0);
         *changed = 1;
 
         return NGX_OK;
     }
 
     found = 0;
-    cookie = (*cookies)->elts;
+    cookie = cookies->elts;
 
-    for (i = 0; i < (*cookies)->nelts; i++) {
+    for (i = 0; i < cookies->nelts; i++) {
         if (cookie[i].cleared) {
             continue;
         }
@@ -664,7 +662,7 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
         return NGX_OK;
     }
 
-    cookie = ngx_array_push(*cookies);
+    cookie = ngx_array_push(cookies);
     if (cookie == NULL) {
         return NGX_ERROR;
     }
@@ -672,7 +670,7 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
     cookie->name = rule->name;
     cookie->value = value;
     cookie->cleared = 0;
-    cookie->has_equals = rule->name.len != 0;
+    cookie->has_equals = (rule->name.len != 0);
     *changed = 1;
 
     return NGX_OK;
@@ -683,12 +681,12 @@ static ngx_int_t
 ngx_http_proxy_request_cookies_control_rebuild_header(ngx_http_request_t *r,
     ngx_list_t *headers, ngx_table_elt_t *cookie_header, ngx_array_t *cookies)
 {
-    size_t                                           len;
-    u_char                                          *p, *dst;
-    ngx_uint_t                                       i, first;
-    ngx_list_part_t                                 *part;
-    ngx_table_elt_t                                 *h;
-    ngx_http_proxy_request_cookies_control_cookie_t *cookie;
+    size_t                                            len;
+    u_char                                           *p, *dst;
+    ngx_uint_t                                        i, first;
+    ngx_list_part_t                                  *part;
+    ngx_table_elt_t                                  *h;
+    ngx_http_proxy_request_cookies_control_cookie_t  *cookie;
 
     len = 0;
     cookie = cookies->elts;
@@ -706,7 +704,7 @@ ngx_http_proxy_request_cookies_control_rebuild_header(ngx_http_request_t *r,
         part = &headers->part;
         h = part->elts;
 
-        for (i = 0; /* void */; i++) {
+        for (i = 0; /* void */ ; i++) {
             if (i >= part->nelts) {
                 if (part->next == NULL) {
                     break;
@@ -779,7 +777,7 @@ ngx_http_proxy_request_cookies_control_rebuild_header(ngx_http_request_t *r,
     part = &headers->part;
     h = part->elts;
 
-    for (i = 0; /* void */; i++) {
+    for (i = 0; /* void */ ; i++) {
         if (i >= part->nelts) {
             if (part->next == NULL) {
                 break;
@@ -818,8 +816,7 @@ ngx_http_proxy_request_cookies_control_is_cookie_header(ngx_table_elt_t *h)
         return NGX_DECLINED;
     }
 
-    if (ngx_strncasecmp(h->key.data, (u_char *) "Cookie",
-                        sizeof("Cookie") - 1)
+    if (ngx_strncasecmp(h->key.data, (u_char *) "Cookie", sizeof("Cookie") - 1)
         != 0)
     {
         return NGX_DECLINED;
@@ -891,11 +888,10 @@ ngx_http_proxy_request_cookies_control_match_name(ngx_str_t *name,
 static ngx_int_t
 ngx_http_proxy_request_cookies_control_init(ngx_conf_t *cf)
 {
-    ngx_http_proxy_filter_pt          *h;
-    ngx_http_proxy_filter_main_conf_t *pmcf;
+    ngx_http_proxy_filter_pt           *h;
+    ngx_http_proxy_filter_main_conf_t  *pmcf;
 
-    pmcf = ngx_http_conf_get_module_main_conf(cf,
-                                              ngx_http_proxy_filter_module);
+    pmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_proxy_filter_module);
     if (pmcf == NULL) {
         return NGX_ERROR;
     }
@@ -915,15 +911,15 @@ static char *
 ngx_http_proxy_request_cookies_control_directive(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf)
 {
-    ngx_http_proxy_request_cookies_control_loc_conf_t *clcf = conf;
+    ngx_http_proxy_request_cookies_control_loc_conf_t  *clcf = conf;
 
-    ngx_str_t                                        *arg, *n;
+    ngx_str_t                                      *arg, *n;
 #if !(NGX_EXPR)
-    ngx_str_t                                         s;
+    ngx_str_t                                       s;
 #endif
-    ngx_uint_t                                        cur;
-    ngx_http_compile_complex_value_t                  ccv;
-    ngx_http_proxy_request_cookies_control_rule_t    *rule;
+    ngx_uint_t                                      cur;
+    ngx_http_compile_complex_value_t                ccv;
+    ngx_http_proxy_request_cookies_control_rule_t  *rule;
 
     arg = cf->args->elts;
 
@@ -1082,7 +1078,8 @@ ngx_http_proxy_request_cookies_control_directive(ngx_conf_t *cf,
         }
 
         if (cur >= cf->args->nelts) {
-            rule->id = clcf->rules_cnt++;
+            ngx_http_proxy_request_cookies_control_index(clcf, rule);
+
             return NGX_CONF_OK;
         }
 
@@ -1096,8 +1093,8 @@ ngx_http_proxy_request_cookies_control_directive(ngx_conf_t *cf,
 
         rule->name = arg[cur];
 
-        rule->wildcard = rule->name.len != 0
-                         && rule->name.data[rule->name.len - 1] == '*';
+        rule->wildcard = (rule->name.len != 0
+                          && rule->name.data[rule->name.len - 1] == '*');
 
         if (rule->wildcard) {
             if (rule->opcode != NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_CLEAR) {
@@ -1195,7 +1192,7 @@ ngx_http_proxy_request_cookies_control_directive(ngx_conf_t *cf,
         return NGX_CONF_ERROR;
     }
 
-    rule->id = clcf->rules_cnt++;
+    ngx_http_proxy_request_cookies_control_index(clcf, rule);
 
     return NGX_CONF_OK;
 }
@@ -1220,14 +1217,15 @@ static char *
 ngx_http_proxy_request_cookies_control_merge_loc_conf(ngx_conf_t *cf,
     void *parent, void *child)
 {
-    ngx_http_proxy_request_cookies_control_loc_conf_t *prev = parent;
-    ngx_http_proxy_request_cookies_control_loc_conf_t *conf = child;
-    ngx_flag_t                                         conditional;
-    ngx_uint_t                                         i, j;
-    ngx_uint_t                                         orig_len, prev_len;
-    ngx_uint_t                                         copy_count, pos;
-    ngx_http_proxy_request_cookies_control_rule_t     *prev_r, *r;
-    ngx_http_proxy_request_cookies_control_bitmap_t    disable_map;
+    ngx_http_proxy_request_cookies_control_loc_conf_t  *prev = parent;
+    ngx_http_proxy_request_cookies_control_loc_conf_t  *conf = child;
+
+    ngx_flag_t                                       conditional;
+    ngx_uint_t                                       i, j;
+    ngx_uint_t                                       orig_len, prev_len;
+    ngx_uint_t                                       copy_count, pos;
+    ngx_http_proxy_request_cookies_control_rule_t   *prev_r, *r;
+    ngx_http_proxy_request_cookies_control_bitmap_t  disable_map;
 
     if (conf->rules == NULL || conf->rules->nelts == 0) {
         conf->rules = prev->rules;
@@ -1241,7 +1239,7 @@ ngx_http_proxy_request_cookies_control_merge_loc_conf(ngx_conf_t *cf,
         prev_r = prev->rules->elts;
 
         if (ngx_http_proxy_request_cookies_control_bitmap_init(
-                &disable_map, prev->rules_cnt, cf->pool)
+                &disable_map, prev_len, cf->pool)
             != NGX_OK)
         {
             return NGX_CONF_ERROR;
@@ -1250,12 +1248,13 @@ ngx_http_proxy_request_cookies_control_merge_loc_conf(ngx_conf_t *cf,
         for (i = 0; i < orig_len; i++) {
 
 #if (NGX_EXPR)
-            conditional = r[i].expr_id != NGX_EXPR_NO_WHEN_ID;
+            conditional = (r[i].expr_id != NGX_EXPR_NO_WHEN_ID);
 #else
-            conditional = r[i].filter != NULL;
+            conditional = (r[i].filter != NULL);
 #endif
 
-            if (conditional || r[i].next
+            if (conditional
+                || r[i].next
                 || r[i].opcode == NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_KEEP
                 || r[i].wildcard)
             {
@@ -1279,8 +1278,8 @@ ngx_http_proxy_request_cookies_control_merge_loc_conf(ngx_conf_t *cf,
                     continue;
                 }
 
-                ngx_http_proxy_request_cookies_control_bitmap_set(&disable_map,
-                                                                  prev_r[j].id);
+                ngx_http_proxy_request_cookies_control_bitmap_set(
+                    &disable_map, j);
             }
         }
 
@@ -1288,7 +1287,7 @@ ngx_http_proxy_request_cookies_control_merge_loc_conf(ngx_conf_t *cf,
 
         for (j = 0; j < prev_len; j++) {
             if (ngx_http_proxy_request_cookies_control_bitmap_isset(
-                    &disable_map, prev_r[j].id)
+                    &disable_map, j)
                 != NGX_OK)
             {
                 copy_count++;
@@ -1305,7 +1304,7 @@ ngx_http_proxy_request_cookies_control_merge_loc_conf(ngx_conf_t *cf,
 
             for (j = 0; j < prev_len; j++) {
                 if (ngx_http_proxy_request_cookies_control_bitmap_isset(
-                        &disable_map, prev_r[j].id)
+                        &disable_map, j)
                     != NGX_OK)
                 {
                     r[pos++] = prev_r[j];
@@ -1315,11 +1314,9 @@ ngx_http_proxy_request_cookies_control_merge_loc_conf(ngx_conf_t *cf,
 
         r = conf->rules->elts;
 
-        for (i = 0; i < conf->rules->nelts; i++) {
-            r[i].id = i;
+        for (i = orig_len; i < conf->rules->nelts; i++) {
+            ngx_http_proxy_request_cookies_control_index(conf, &r[i]);
         }
-
-        conf->rules_cnt = conf->rules->nelts;
     }
 
     return NGX_CONF_OK;
