@@ -81,9 +81,11 @@ static ngx_int_t ngx_http_proxy_request_cookies_control_parse_cookie_value(
 static ngx_int_t ngx_http_proxy_request_cookies_control_exec(
     ngx_http_request_t *r, ngx_list_t *headers, ngx_array_t *rules,
     ngx_uint_t rules_cnt);
-static ngx_int_t ngx_http_proxy_request_cookies_control_parse_headers(
-    ngx_http_request_t *r, ngx_list_t *headers, ngx_array_t *cookies,
+static ngx_array_t *ngx_http_proxy_request_cookies_control_parse_headers(
+    ngx_http_request_t *r, ngx_list_t *headers,
     ngx_table_elt_t **cookie_header);
+static ngx_int_t ngx_http_proxy_request_cookies_control_match_condition(
+    ngx_http_request_t *r, ngx_http_proxy_request_cookies_control_rule_t *rule);
 static ngx_int_t ngx_http_proxy_request_cookies_control_exec_rule(
     ngx_http_request_t *r, ngx_array_t *cookies,
     ngx_http_proxy_request_cookies_control_rule_t *rule, ngx_uint_t *changed);
@@ -373,23 +375,6 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    cookies = ngx_array_create(
-                  r->pool, 4,
-                  sizeof(ngx_http_proxy_request_cookies_control_cookie_t));
-    if (cookies == NULL) {
-        return NGX_ERROR;
-    }
-
-    cookie_header = NULL;
-
-    if (ngx_http_proxy_request_cookies_control_parse_headers(r, headers,
-                                                             cookies,
-                                                             &cookie_header)
-        != NGX_OK)
-    {
-        return NGX_ERROR;
-    }
-
     if (ngx_http_proxy_request_cookies_control_bitmap_init(&locked, rules_cnt,
                                                            r->pool)
         != NGX_OK)
@@ -397,6 +382,8 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
+    cookies = NULL;
+    cookie_header = NULL;
     filtered = 0;
     rule = rules->elts;
 
@@ -410,11 +397,8 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
             continue;
         }
 
-        changed = 0;
-
-        rc = ngx_http_proxy_request_cookies_control_exec_rule(r, cookies,
-                                                              &rule[i],
-                                                              &changed);
+        rc = ngx_http_proxy_request_cookies_control_match_condition(r,
+                                                                    &rule[i]);
         if (rc == NGX_ERROR) {
             return rc;
         }
@@ -423,8 +407,25 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
             continue;
         }
 
-        if (changed) {
-            filtered = 1;
+        if (rule[i].opcode != NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_PASS) {
+            if (cookies == NULL) {
+                cookies = ngx_http_proxy_request_cookies_control_parse_headers(
+                              r, headers, &cookie_header);
+                if (cookies == NULL) {
+                    return NGX_ERROR;
+                }
+            }
+
+            rc = ngx_http_proxy_request_cookies_control_exec_rule(r, cookies,
+                                                                  &rule[i],
+                                                                  &changed);
+            if (rc != NGX_OK) {
+                return rc;
+            }
+
+            if (changed) {
+                filtered = 1;
+            }
         }
 
         if (!rule[i].next && rule[i].slot != NGX_CONF_UNSET_UINT) {
@@ -447,13 +448,20 @@ ngx_http_proxy_request_cookies_control_exec(ngx_http_request_t *r,
 }
 
 
-static ngx_int_t
+static ngx_array_t *
 ngx_http_proxy_request_cookies_control_parse_headers(ngx_http_request_t *r,
-    ngx_list_t *headers, ngx_array_t *cookies, ngx_table_elt_t **cookie_header)
+    ngx_list_t *headers, ngx_table_elt_t **cookie_header)
 {
     ngx_uint_t        i;
+    ngx_array_t      *cookies;
     ngx_list_part_t  *part;
     ngx_table_elt_t  *h;
+
+    cookies = ngx_array_create(r->pool, 4,
+                       sizeof(ngx_http_proxy_request_cookies_control_cookie_t));
+    if (cookies == NULL) {
+        return NULL;
+    }
 
     *cookie_header = NULL;
     part = &headers->part;
@@ -489,9 +497,45 @@ ngx_http_proxy_request_cookies_control_parse_headers(ngx_http_request_t *r,
                 r, &h[i].value, cookies)
             != NGX_OK)
         {
-            return NGX_ERROR;
+            return NULL;
         }
     }
+
+    return cookies;
+}
+
+
+static ngx_int_t
+ngx_http_proxy_request_cookies_control_match_condition(ngx_http_request_t *r,
+    ngx_http_proxy_request_cookies_control_rule_t *rule)
+{
+#if (NGX_EXPR)
+
+    if (ngx_http_expr_get_result(r, rule->expr_id) != NGX_EXPR_WHEN_HIT) {
+        return NGX_DECLINED;
+    }
+
+#else
+    ngx_str_t  value;
+
+    if (rule->filter == NULL) {
+        return NGX_OK;
+    }
+
+    if (ngx_http_complex_value(r, rule->filter, &value) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (value.len == 0 || (value.len == 1 && value.data[0] == '0')) {
+        if (!rule->negative) {
+            return NGX_DECLINED;
+        }
+
+    } else if (rule->negative) {
+        return NGX_DECLINED;
+    }
+
+#endif
 
     return NGX_OK;
 }
@@ -508,33 +552,6 @@ ngx_http_proxy_request_cookies_control_exec_rule(ngx_http_request_t *r,
     ngx_http_proxy_request_cookies_control_cookie_t  *cookie;
 
     *changed = 0;
-
-#if (NGX_EXPR)
-    if (ngx_http_expr_get_result(r, rule->expr_id) != NGX_EXPR_WHEN_HIT) {
-        return NGX_DECLINED;
-    }
-#else
-    if (rule->filter) {
-        if (ngx_http_complex_value(r, rule->filter, &value) != NGX_OK) {
-            return NGX_ERROR;
-        }
-
-        if (value.len == 0 || (value.len == 1 && value.data[0] == '0')) {
-            if (!rule->negative) {
-                return NGX_DECLINED;
-            }
-
-        } else {
-            if (rule->negative) {
-                return NGX_DECLINED;
-            }
-        }
-    }
-#endif
-
-    if (rule->opcode == NGX_HTTP_PROXY_REQUEST_COOKIES_CONTROL_PASS) {
-        return NGX_OK;
-    }
 
     cookie = cookies->elts;
 
