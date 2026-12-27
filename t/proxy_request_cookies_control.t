@@ -20,7 +20,7 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http proxy rewrite ngx_expr_module
 	ngx_http_proxy_filter_module
-	ngx_http_proxy_request_cookies_control_module/)->plan(38);
+	ngx_http_proxy_request_cookies_control_module/)->plan(48);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -90,6 +90,46 @@ http {
             proxy_pass http://127.0.0.1:8081;
         }
 
+        location = /exact-then-ci {
+            proxy_request_cookie_control set sid first;
+            proxy_request_cookie_control set -i sid second;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /ci-then-exact {
+            proxy_request_cookie_control set -i sid first;
+            proxy_request_cookie_control set sid second;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /ci-clear-then-exact {
+            proxy_request_cookie_control clear -i SID;
+            proxy_request_cookie_control set sid second;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /lock-absent {
+            proxy_request_cookie_control clear absent;
+            proxy_request_cookie_control set absent created;
+            proxy_request_cookie_control pass passed;
+            proxy_request_cookie_control set passed created;
+            proxy_request_cookie_control rewrite rewritten value;
+            proxy_request_cookie_control set rewritten created;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /empty-locked {
+            proxy_request_cookie_control set empty "";
+            proxy_request_cookie_control set empty later;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /keep-continue {
+            proxy_request_cookie_control keep keep;
+            proxy_request_cookie_control set dropped recreated;
+            proxy_pass http://127.0.0.1:8081;
+        }
+
         location = /add {
             proxy_request_cookie_control add new-cookie $arg_value;
             proxy_pass http://127.0.0.1:8081;
@@ -139,6 +179,7 @@ http {
         expr child_selected str_eq $arg_mode special;
 
         proxy_request_cookie_control set inherited parent;
+        proxy_request_cookie_control set -i cross parent;
         proxy_request_cookie_control set unrelated parent-only;
 
         location = /inherit {
@@ -155,6 +196,11 @@ http {
                 proxy_request_cookie_control set inherited selected;
             }
 
+            proxy_pass http://127.0.0.1:8081;
+        }
+
+        location = /cross-inherit {
+            proxy_request_cookie_control set cross child;
             proxy_pass http://127.0.0.1:8081;
         }
     }
@@ -219,6 +265,29 @@ is(cookie_body(response('/empty?value=', 8080, 'Cookie: vanish=old')), '',
 is(cookie_body(response('/add?value=dynamic', 8080)), 'new-cookie=dynamic',
 	'a rule can create the first Cookie header');
 
+my $exact_then_ci = response('/exact-then-ci', 8080,
+	'Cookie: sid=old; SID=old');
+is(cookie_value($exact_then_ci, 'sid'), 'first',
+	'an exact rule keeps its matching cookie locked');
+is(cookie_value($exact_then_ci, 'SID'), 'second',
+	'a later case-insensitive rule still handles another case variant');
+
+is(cookie_body(response('/ci-then-exact', 8080)), 'sid=first',
+	'a case-insensitive rule locks its canonical name before an exact rule');
+is(cookie_body(response('/ci-clear-then-exact', 8080)), '',
+	'a case-insensitive clear rule locks absent variants before an exact rule');
+is(cookie_value(response('/ci-then-exact', 8080, 'Cookie: SID=old'), 'SID'),
+	'first', 'case-insensitive locking preserves the original variant');
+
+is(cookie_body(response('/lock-absent', 8080)), '',
+	'clear, pass and rewrite lock names even when no cookie exists');
+is(cookie_body(response('/empty-locked', 8080)), '',
+	'an empty set does not allow a later rule to recreate the cookie');
+
+is(cookie_body(response('/keep-continue', 8080,
+	'Cookie: keep=one; dropped=old')), 'keep=one; dropped=recreated',
+	'keep continues to the following rule after filtering');
+
 is(cookie_value(response('/conditional?mode=special', 8080), 'selected'),
 	'condition', 'matching condition selects its rule');
 is(cookie_value(response('/conditional?mode=other', 8080), 'selected'),
@@ -270,6 +339,13 @@ is(cookie_value($parent, 'inherited'), 'parent',
 	'parent rule remains when child condition misses');
 is(cookie_value($parent, 'unrelated'), 'parent-only',
 	'parent fallback preserves unrelated rules');
+
+my $cross = response('/cross-inherit', 8082,
+	'Cookie: cross=old; CROSS=old');
+is(cookie_value($cross, 'cross'), 'child',
+	'a child exact rule locks only its exact cookie variant');
+is(cookie_value($cross, 'CROSS'), 'parent',
+	'an inherited case-insensitive rule handles another variant');
 
 ###############################################################################
 
